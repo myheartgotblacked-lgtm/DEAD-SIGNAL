@@ -1,19 +1,30 @@
-// شب زامبی‌ها ۷.۷ - سرور بازی (فقط Node.js لازم است، بدون npm install)
+// شب زامبی‌ها ۸.۰ جنگل - سرور بازی (فقط Node.js لازم است، بدون npm install)
 const http=require('http'),fs=require('fs'),crypto=require('crypto'),os=require('os');
 const PORT=3002;
 const html=fs.readFileSync(__dirname+'/index.html'),three=fs.readFileSync(__dirname+'/three.min.js');
 const srv=http.createServer((q,r)=>{if(q.url.startsWith('/three.min.js')){r.writeHead(200,{'Content-Type':'text/javascript'});r.end(three)}else{r.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});r.end(html)}});
 const clients=new Set();let nid=0,zid=0;
+const ADMIN_PASS='admin1111',admins=new Set();
+// ---------- ذخیره‌ی دیتای بازیکن‌ها (داخل save.json کنار سرور) ----------
+const SAVE=__dirname+'/save.json';let DB={};try{DB=JSON.parse(fs.readFileSync(SAVE,'utf8'))}catch(e){}
+const MAX_PLAYERS=10,SKINS={default:0,santa:300,elf:300,frost:600,zombieslayer:800,golden:1500};
+function saveProf(p){DB[p.name]={money:p.money,xp:p.xp,skin:p.skin,friends:p.friends,bought:p.bought}}
+function autosave(){for(const p of Object.values(S.players))saveProf(p);try{fs.writeFileSync(SAVE,JSON.stringify(DB,null,1))}catch(e){}}
+setInterval(autosave,20000);
+// بتل پس: هر ۱۰۰ امتیاز یک سطح؛ هر سطح ۱۵۰$ جایزه
+const lvl=p=>Math.floor((p.xp||0)/100)+1;
+function addXP(p,n){const l0=lvl(p);p.xp=(p.xp||0)+n;const d=lvl(p)-l0;if(d>0){p.money+=150*d;say('🏅 '+p.name+' به سطح '+lvl(p)+' بتل‌پس رسید! +'+150*d+'$')}}
 
 // ---------- WebSocket ساده ----------
 srv.on('upgrade',(req,sock)=>{
   const k=crypto.createHash('sha1').update(req.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+k+'\r\n\r\n');
   sock.setNoDelay(true);
+  if(clients.size>=MAX_PLAYERS){sock.end();return}
   const c={sock,buf:Buffer.alloc(0),id:++nid};clients.add(c);
   send(c,JSON.stringify({t:'init',id:c.id,walls:WALLS,wins:WINS.map(w=>[w.x,w.y,w.h,w.rm]),doors:DOORS.map(d=>[d.x,d.y,d.h,d.cost,d.secret]),buys:BUYS.map(b=>[b.w,b.x,b.y,b.f,WEP[b.w][0]]),box:[BOX.x,BOX.y],rooms:ROOMS,stars:STARS.map(a=>[a.x,a.y]),pres:PRES.map(a=>[a.x,a.y]),sn:[SN.x,SN.y]}));
   sock.on('data',d=>{c.buf=Buffer.concat([c.buf,d]);parse(c)});
-  const bye=()=>{if(!clients.has(c))return;clients.delete(c);const p=S.players[c.id];if(p)say(p.name+' رفت');delete S.players[c.id]};
+  const bye=()=>{if(!clients.has(c))return;clients.delete(c);admins.delete(c.id);const p=S.players[c.id];if(p)say(p.name+' رفت');delete S.players[c.id]};
   sock.on('close',bye);sock.on('error',bye);
 });
 function parse(c){for(;;){const b=c.buf;if(b.length<2)return;const op=b[0]&15;let len=b[1]&127,o=2;
@@ -65,7 +76,24 @@ function fresh(){return{x:1700+Math.random()*60-30,y:1200+Math.random()*80-40,a:
 function say(s){msgs.push(s)}
 function give(p,w){if(!p.own.includes(w)){if(p.own.length>=3)p.own[p.wep==='pistol'?2:p.own.indexOf(p.wep)]=w;else p.own.push(w)}p.am[w]=WEP[w][5];p.wep=w}
 function onMsg(c,m){
-  if(m.t==='join'&&!S.players[c.id]){const n=String(m.n||'بازیکن').slice(0,12);S.players[c.id]=Object.assign({id:c.id,name:n,col:COL[c.id%COL.length]},fresh());say(n+' وارد شد 🎄');return}
+  if(m.t==='join'&&!S.players[c.id]){const n=String(m.n||'بازیکن').slice(0,12),sv=DB[n]||{};
+    S.players[c.id]=Object.assign({id:c.id,name:n,col:COL[c.id%COL.length],xp:sv.xp||0,skin:sv.skin||'default',friends:sv.friends||[],bought:sv.bought||['default']},fresh());
+    S.players[c.id].money=sv.money!==undefined?sv.money:500;say(n+' وارد شد 🎄');return}
+  // اسکین: خرید و انتخاب
+  if(m.t==='skin'&&S.players[c.id]){const q=S.players[c.id];if(!SKINS.hasOwnProperty(m.s))return;
+    if(q.bought.includes(m.s)){q.skin=m.s;return}
+    if(q.money>=SKINS[m.s]){q.money-=SKINS[m.s];q.bought.push(m.s);q.skin=m.s;say('🛒 '+q.name+' اسکین '+m.s+' خرید')}return}
+  // دوست: درخواست و پذیرش (با نام بازیکن)
+  if(m.t==='friend'&&S.players[c.id]){const q=S.players[c.id],tg=Object.values(S.players).find(x=>x.name===m.n);if(!tg||tg===q)return;
+    if(!q.friends.includes(tg.name)){q.friends.push(tg.name);if(!tg.friends.includes(q.name))tg.friends.push(q.name)}
+    say('🤝 '+q.name+' و '+tg.name+' دوست شدن');return}
+  if(m.t==='admin'){if(String(m.pw)===ADMIN_PASS){admins.add(c.id);send(c,JSON.stringify({t:'admin',ok:1}))}else send(c,JSON.stringify({t:'admin',ok:0}));return}
+  if(m.t==='cheat'&&admins.has(c.id)){const q=S.players[c.id];if(!q)return;
+    if(m.k==='money'){q.money+=1000;say('🛠️ '+q.name+': +1000$')}
+    if(m.k==='hp'){q.hp=100;q.down=0;q.dead=0}
+    if(m.k==='ammo'){for(const w of q.own)if(WEP[w][5]>0)q.am[w]=WEP[w][5]}
+    if(m.k==='guns'){for(const w of Object.keys(WEP))if(!q.own.includes(w)){if(q.own.length<3)q.own.push(w);q.am[w]=WEP[w][5]}}
+    return}
   const p=S.players[c.id];if(!p)return;if(m.t==='in')p.inp=m;if(m.t==='k'&&p.own[m.n])p.wep=p.own[m.n]}
 function mv(o,dx,dy,r,sw){o.x=Math.max(r,Math.min(MW-r,o.x+dx));o.y=Math.max(r,Math.min(MH-r,o.y+dy));
   const f=(wx,wy,ww,wh)=>{const cx=Math.max(wx,Math.min(wx+ww,o.x)),cy=Math.max(wy,Math.min(wy+wh,o.y)),ex=o.x-cx,ey=o.y-cy,d=Math.hypot(ex,ey);if(d<r&&d>0){o.x=cx+ex/d*r;o.y=cy+ey/d*r}};
@@ -117,7 +145,7 @@ function reward(p){const r=Math.random();
 function spawnZ(t){if(S.z.length>=100)return;const[x,y]=spawnPt(Object.values(S.players)),w=S.wave;
   if(t===undefined){const r=Math.random();t=r<Math.min(.04+w*.02,.25)?2:r<Math.min(.1+w*.05,.5)?1:0}
   const d=ZT[t],hp=d[0]*(1+w*.1)*(t===3?Object.keys(S.players).length:1);S.z.push({id:++zid,x,y,t,hp,mh:hp,sp:d[1]*(1+w*.015),r:d[2],dmg:d[3],a:0,cd:0,bc:0})}
-let fieldT=0,netTick=0;
+let fieldT=0,netTick=0,needField=0;
 setInterval(()=>{
   const P=Object.values(S.players);if(!P.length){if(S.wave)reset();return}
   ENV.tod=(ENV.tod+T/480)%1;if((ENV.wt-=T)<=0){ENV.wt=70+Math.random()*90;const r=Math.random(),n=r<.4?4:(r*4/.6|0)%4;if(n!==ENV.wx){ENV.wx=n;say(WX[n])}}
@@ -133,21 +161,22 @@ setInterval(()=>{
   for(const p of P)p.br=0;
   for(const p of P){if(p.dead)continue;const i=p.inp;
     if(p.down){if((p.bleed-=T)<=0){p.dead=1;p.down=0;say(p.name+' مُرد 💀 (موج بعد برمی‌گرده)')}continue}
-    let dx=+i.mx||0,dy=+i.my||0,l=Math.max(1,Math.hypot(dx,dy));mv(p,dx/l*190*T,dy/l*190*T,16,1);
+    let dx=+i.mx||0,dy=+i.my||0,l=Math.max(1,Math.hypot(dx,dy));const spd=i.sprint&&dy>0?290:190;mv(p,dx/l*spd*T,dy/l*spd*T,16,1);
     p.a=+i.ang||0;p.cd-=T;p.hurt-=T;if(p.hurt<=0&&p.hp<100)p.hp=Math.min(100,p.hp+4*T);
     if(i.f&&p.cd<=0){const w=WEP[p.wep];if(p.am[p.wep]!==0){p.cd=w[2];if(p.am[p.wep]>0)p.am[p.wep]--;for(let k=0;k<w[3];k++)shoot(p,w)}else{p.cd=.35;fx.push([9,p.id])}}
     const ed=i.r&&!p.lr;p.lr=i.r;
     if(i.r){let best=null,bd=85;const cand=(d,fn)=>{if(d<bd){bd=d;best=fn}};
-      for(const d of DOORS)if(!d.open&&!d.secret)cand(Math.hypot(d.x-p.x,d.y-p.y),()=>{if(ed&&p.money>=d.cost){p.money-=d.cost;d.open=1;doorsChanged();field(P);say('🚪 '+p.name+' در را باز کرد');fx.push([6])}});
+      for(const d of DOORS)if(!d.open&&!d.secret)cand(Math.hypot(d.x-p.x,d.y-p.y),()=>{if(ed&&p.money>=d.cost){p.money-=d.cost;d.open=1;doorsChanged();needField=1;say('🚪 '+p.name+' در را باز کرد');fx.push([6])}});
       for(const b of BUYS)cand(Math.hypot(b.x-p.x,b.y-p.y),()=>{if(!ed)return;const w=WEP[b.w],c=p.own.includes(b.w)?w[0]/2|0:w[0];if(p.money>=c){p.money-=c;give(p,b.w);fx.push([7,p.id])}});
       cand(Math.hypot(BOX.x-p.x,BOX.y-p.y),()=>{if(!ed)return;if(BOX.res&&BOX.who===p.id){give(p,BOX.res);fx.push([7,p.id]);BOX.res=null}else if(BOX.t<=0&&!BOX.res&&p.money>=950){p.money-=950;BOX.t=3;BOX.who=p.id;fx.push([8])}});
       for(const s of STARS)if(!s.got)cand(Math.hypot(s.x-p.x,s.y-p.y),()=>{if(!ed)return;s.got=1;fx.push([7,p.id]);const n=STARS.filter(q=>q.got).length;say('⭐ '+p.name+' یک ستاره‌ی طلایی پیدا کرد ('+n+'/3)');
-        if(n===3){SECRET.open=1;doorsChanged();field(P);say('🔓 صدای قفلی از کتابخانه می‌آید... یک اتاق مخفی باز شد!');fx.push([6])}});
+        if(n===3){SECRET.open=1;doorsChanged();needField=1;say('🔓 صدای قفلی از کتابخانه می‌آید... یک اتاق مخفی باز شد!');fx.push([6])}});
       for(const s of PRES)if(!s.got)cand(Math.hypot(s.x-p.x,s.y-p.y),()=>{if(!ed)return;s.got=1;fx.push([7,p.id]);reward(p)});
       for(const w of WINS)if(w.b<6&&ACC[w.rm])cand(Math.hypot(w.ix-p.x,w.iy-p.y),()=>{if((p.rp=(p.rp||0)+T)>.6){p.rp=0;w.b++;p.money+=10;fx.push([5])}});
       if(best)best()}
     if(i.e)for(const q of P)if(q.down&&Math.hypot(q.x-p.x,q.y-p.y)<55){q.br=1;q.rv+=T;if(q.rv>=3){q.down=0;q.hp=50;q.rv=0;say(p.name+' '+q.name+' رو نجات داد ❤️')}}}
   for(const p of P)if(!p.br)p.rv=0;
+  if(needField){needField=0;field(P)}
   if((fieldT-=T)<=0){fieldT=.8;field(P)}
   for(const z of S.z){let tg=null,bd=1e9;for(const p of P)if(!p.dead&&!p.down){const d=Math.hypot(p.x-z.x,p.y-z.y);if(d<bd){bd=d;tg=p}}
     if(z.burn>0){z.burn-=T;z.hp-=9*T;if(z.hp<=0){kill(z,S.players[z.bp]||P[0]);continue}}
@@ -184,6 +213,6 @@ setInterval(()=>{
 },1000/30);
 
 srv.listen(PORT,'0.0.0.0',()=>{
-  console.log('\n🎄 سرور شب زامبی‌ها v7.9 (ساخت آرین) روشن شد!\nخودت: http://localhost:'+PORT+'\nدوستانت یکی از این آدرس‌ها را در مرورگر باز کنند:');
+  console.log('\n🎄 سرور شب زامبی‌ها v8.0 جنگل (ساخت آرین) روشن شد!\nخودت: http://localhost:'+PORT+'\nدوستانت یکی از این آدرس‌ها را در مرورگر باز کنند:')
   for(const l of Object.values(os.networkInterfaces()).flat())if(l.family==='IPv4'&&!l.internal)console.log('  http://'+l.address+':'+PORT);
 });
